@@ -1,4 +1,4 @@
-# Empire79 Self-Chat Project (Attempt 2)
+# MiniGPT Project
 
 **Principal Investigator:** Noob Coder
 
