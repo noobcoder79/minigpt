@@ -1,5 +1,8 @@
 import os
 import torch
+from dotenv import load_dotenv
+
+load_dotenv()
 
 BASE_DIR = "/workspace"
 CACHE_ROOT = os.path.join(BASE_DIR, "hf_cache")
@@ -63,8 +66,8 @@ class DevConfig(Config):
     MAX_SEQ_LENGTH = 512  # Shorter sequences for memory
     
     # Output
-    OUTPUT_DIR = "/workspace/attempt2/results_pretrain"
-    LOG_FILE = "/workspace/attempt2/logs/pretraining.log"
+    OUTPUT_DIR = "/workspace/results_pretrain"
+    LOG_FILE = "/workspace/logs/pretraining.log"
 
 class ProdConfig(Config):
     """Production Configuration (RunPod/Local RTX 3090/4090 - 24GB VRAM)
@@ -101,8 +104,8 @@ class ProdConfig(Config):
     MAX_SEQ_LENGTH = 1024
     
     # Output - Persistent volume on RunPod
-    OUTPUT_DIR = "/workspace/attempt2/results_pretrain"
-    LOG_FILE = "/workspace/attempt2/logs/pretraining.log"
+    OUTPUT_DIR = "/workspace/results_pretrain"
+    LOG_FILE = "/workspace/logs/pretraining.log"
 
 class ProdLargeConfig(Config):
     """Production Large Configuration (RunPod A6000/A100 - 48GB+ VRAM)
@@ -138,8 +141,8 @@ class ProdLargeConfig(Config):
     MAX_SEQ_LENGTH = 1024
     
     # Output
-    OUTPUT_DIR = "/workspace/attempt2/results_pretrain_large"
-    LOG_FILE = "/workspace/attempt2/logs/pretraining_large.log"
+    OUTPUT_DIR = "/workspace/results_pretrain_large"
+    LOG_FILE = "/workspace/logs/pretraining_large.log"
 
 def get_config():
     if ENV.upper() == 'PROD':

@@ -11,3 +11,7 @@ attempt2/results/best_model/
 *.log
 *.safetensors
 *.bin
+data/
+attempt2/data/
+hf_cache/
+attempt2/

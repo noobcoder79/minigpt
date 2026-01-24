@@ -1,7 +1,6 @@
 """
 Attempt 2: Pre-training from Scratch with 3-Stage Curriculum Learning.
 1. Literacy (English) -> 2. Knowledge (Wikipedia) -> 3. Reasoning (Math/Logic)
-Everything is managed under /workspace/attempt2.
 """
 import os
 import sys
@@ -28,7 +27,6 @@ from tqdm import tqdm
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from config import current_config, ENV
 from gemini_eval import GeminiEvaluator, EVAL_PROMPTS
-from improve_training import create_validation_split
 
 class PretrainCurriculumConfig:
     def __init__(self, base_config):
@@ -36,8 +34,9 @@ class PretrainCurriculumConfig:
         self.DEVICE = base_config.DEVICE
         self.SEED = base_config.SEED
         
-        # ROOT
-        self.ROOT = "/workspace/attempt2"
+        # ROOT - Use current directoy or what base_config says
+        # Overriding /workspace for local compatibility
+        self.ROOT = "."
         
         # Paths - 3 Stage Data
         self.DATA_LITERACY = os.path.join(self.ROOT, "data/pretrain_3stage/p1_literacy")
@@ -47,32 +46,34 @@ class PretrainCurriculumConfig:
         self.OUTPUT_DIR = os.path.join(self.ROOT, "results_pretrain")
         self.LOG_FILE = os.path.join(self.ROOT, "logs/pretraining.log")
         
-        # Architecture (GPT-2 Medium ~355M)
-        self.VOCAB_SIZE = 50257
-        self.MAX_POSITION_EMBEDDINGS = 1024
-        self.N_EMBD = 1024
-        self.N_LAYER = 24
-        self.N_HEAD = 16
-        self.DROPOUT = 0.1
+        # Architecture - Dynamically load from current_config (Dev or Prod)
+        self.VOCAB_SIZE = base_config.VOCAB_SIZE
+        self.MAX_POSITION_EMBEDDINGS = base_config.MAX_POSITION_EMBEDDINGS
+        self.N_EMBD = base_config.N_EMBD
+        self.N_LAYER = base_config.N_LAYER
+        self.N_HEAD = base_config.N_HEAD
+        self.DROPOUT = base_config.DROPOUT
         
         # Hyperparameters
-        self.BATCH_SIZE = 5 # Targeting ~90% GPU utilization stably
-        self.GRADIENT_ACCUMULATION_STEPS = 12 # Effective Batch = 60
-        self.MAX_SEQ_LENGTH = 1024
-        self.WEIGHT_DECAY = 0.01
+        self.BATCH_SIZE = base_config.BATCH_SIZE
+        self.GRADIENT_ACCUMULATION_STEPS = base_config.GRADIENT_ACCUMULATION_STEPS
+        self.MAX_SEQ_LENGTH = base_config.MAX_SEQ_LENGTH
+        self.WEIGHT_DECAY = base_config.WEIGHT_DECAY
         
         # Training schedule - 3 Stages
-        self.STAGE1_STEPS = 25000  # Literacy
-        self.STAGE2_STEPS = 25000  # Knowledge
-        self.STAGE3_STEPS = 25000  # Reasoning
-        self.TOTAL_STEPS = self.STAGE1_STEPS + self.STAGE2_STEPS + self.STAGE3_STEPS # 75k total
+        # Split base_config.MAX_STEPS into 3 parts
+        base_steps = base_config.MAX_STEPS // 3
+        self.STAGE1_STEPS = base_steps
+        self.STAGE2_STEPS = base_steps
+        self.STAGE3_STEPS = base_steps
+        self.TOTAL_STEPS = self.STAGE1_STEPS + self.STAGE2_STEPS + self.STAGE3_STEPS
         
-        self.MAX_LR = 2.5e-4  # Peak LR after warmup
-        self.WARMUP_STEPS = 2000  # 2k warmup
+        self.MAX_LR = base_config.LEARNING_RATE
+        self.WARMUP_STEPS = base_config.WARMUP_STEPS
         
-        self.LOGGING_STEPS = 50
-        self.SAVE_STEPS = 3000
-        self.EVAL_STEPS = 1000 
+        self.LOGGING_STEPS = base_config.LOGGING_STEPS
+        self.SAVE_STEPS = base_config.SAVE_STEPS
+        self.EVAL_STEPS = base_config.EVAL_STEPS
         self.MAX_CHECKPOINTS = 3 
 
 def setup_logging(log_file: str):
@@ -107,14 +108,20 @@ def create_model(config):
     model = GPT2LMHeadModel(model_config)
     return model
 
-def collate_fn(batch, tokenizer, max_length):
-    input_ids = [torch.tensor(item["input_ids"][:max_length], dtype=torch.long) for item in batch if item.get("input_ids")]
-    if not input_ids: return None
-    padded = torch.nn.utils.rnn.pad_sequence(input_ids, batch_first=True, padding_value=tokenizer.pad_token_id).long()
-    attention_mask = (padded != tokenizer.pad_token_id).long()
-    labels = padded.clone()
-    labels[labels == tokenizer.pad_token_id] = -100
-    return {"input_ids": padded, "attention_mask": attention_mask, "labels": labels}
+# Regular function instead of lambda for pickling compliance
+class Collator:
+    def __init__(self, tokenizer, max_length):
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+    
+    def __call__(self, batch):
+        input_ids = [torch.tensor(item["input_ids"][:self.max_length], dtype=torch.long) for item in batch if item.get("input_ids")]
+        if not input_ids: return None
+        padded = torch.nn.utils.rnn.pad_sequence(input_ids, batch_first=True, padding_value=self.tokenizer.pad_token_id).long()
+        attention_mask = (padded != self.tokenizer.pad_token_id).long()
+        labels = padded.clone()
+        labels[labels == self.tokenizer.pad_token_id] = -100
+        return {"input_ids": padded, "attention_mask": attention_mask, "labels": labels}
 
 LITERACY_PROMPTS = [
     "The sky is",
@@ -162,7 +169,6 @@ def train_phase(model, tokenizer, dataloader, optimizer, scheduler, scaler, conf
     total_loss = 0
     global_step = start_step
     
-    # Prompt selection
     if phase_name == "Literacy": eval_prompts = LITERACY_PROMPTS
     elif phase_name == "Knowledge": eval_prompts = KNOWLEDGE_PROMPTS
     else: eval_prompts = REASONING_PROMPTS
@@ -172,7 +178,12 @@ def train_phase(model, tokenizer, dataloader, optimizer, scheduler, scaler, conf
         nonlocal stop_training
         logger.info("Interrupt received! Stopping phase gracefully...")
         stop_training = True
-    signal.signal(signal.SIGINT, signal_handler)
+    
+    # Check if we can set signal (fails on some Windows/Multi environments)
+    try:
+        signal.signal(signal.SIGINT, signal_handler)
+    except:
+        pass
 
     progress_bar = tqdm(total=target_steps, initial=start_step, desc=f"PT {phase_name}", ncols=100)
     
@@ -183,6 +194,7 @@ def train_phase(model, tokenizer, dataloader, optimizer, scheduler, scaler, conf
             
             input_ids, attention_mask, labels = batch["input_ids"].to(device), batch["attention_mask"].to(device), batch["labels"].to(device)
             
+            # Using torch.amp for broader compatibility
             with torch.amp.autocast('cuda'):
                 outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
                 loss = outputs.loss / config.GRADIENT_ACCUMULATION_STEPS
@@ -214,14 +226,17 @@ def train_phase(model, tokenizer, dataloader, optimizer, scheduler, scaler, conf
                 tokenizer.save_pretrained(cp_dir)
                 logger.info(f"Saved checkpoint to {cp_dir}")
 
-                checkpoints = sorted([d for d in os.listdir(config.OUTPUT_DIR) if d.startswith("checkpoint-")], 
-                                    key=lambda x: int(x.split("-")[1]))
-                if len(checkpoints) > config.MAX_CHECKPOINTS:
-                    for old_cp in checkpoints[:-config.MAX_CHECKPOINTS]:
-                        old_cp_path = os.path.join(config.OUTPUT_DIR, old_cp)
-                        import shutil
-                        shutil.rmtree(old_cp_path)
-                        logger.info(f"Deleted old checkpoint: {old_cp_path}")
+                try:
+                    checkpoints = sorted([d for d in os.listdir(config.OUTPUT_DIR) if d.startswith("checkpoint-")], 
+                                        key=lambda x: int(x.split("-")[1]))
+                    if len(checkpoints) > config.MAX_CHECKPOINTS:
+                        for old_cp in checkpoints[:-config.MAX_CHECKPOINTS]:
+                            old_cp_path = os.path.join(config.OUTPUT_DIR, old_cp)
+                            import shutil
+                            shutil.rmtree(old_cp_path)
+                            logger.info(f"Deleted old checkpoint: {old_cp_path}")
+                except Exception as e:
+                    logger.warning(f"Could not clean up checkpoints: {e}")
             
             if global_step % config.EVAL_STEPS == 0:
                 run_inference_eval(model, tokenizer, device, eval_prompts, logger, global_step)
@@ -230,27 +245,31 @@ def train_phase(model, tokenizer, dataloader, optimizer, scheduler, scaler, conf
     return global_step
 
 def main():
+    # Performance hint
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    
     config = PretrainCurriculumConfig(current_config)
     logger = setup_logging(config.LOG_FILE)
     set_seed(config.SEED)
     os.makedirs(config.OUTPUT_DIR, exist_ok=True)
     
-    logger.info("Starting Fresh 3-Stage Curriculum Pre-training")
+    logger.info(f"Starting Curriculum Pre-training (ENV: {ENV})")
     tokenizer = AutoTokenizer.from_pretrained("gpt2")
     tokenizer.pad_token = tokenizer.eos_token
-    model = create_model(config).cuda()
-    device = torch.device("cuda")
+    
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = create_model(config).to(device)
     scaler = torch.amp.GradScaler('cuda')
     
     start_step = 0
-    checkpoints = sorted([d for d in os.listdir(config.OUTPUT_DIR) if d.startswith("checkpoint-")], key=lambda x: int(x.split("-")[1]))
-    if checkpoints:
-        latest = checkpoints[-1]
-        resume_path = os.path.join(config.OUTPUT_DIR, latest)
-        logger.info(f"Resuming from {resume_path}")
-        model = GPT2LMHeadModel.from_pretrained(resume_path).cuda()
-        start_step = int(latest.split("-")[1])
+    if os.path.exists(config.OUTPUT_DIR):
+        checkpoints = sorted([d for d in os.listdir(config.OUTPUT_DIR) if d.startswith("checkpoint-")], key=lambda x: int(x.split("-")[1]))
+        if checkpoints:
+            latest = checkpoints[-1]
+            resume_path = os.path.join(config.OUTPUT_DIR, latest)
+            logger.info(f"Resuming from {resume_path}")
+            model = GPT2LMHeadModel.from_pretrained(resume_path).to(device)
+            start_step = int(latest.split("-")[1])
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.MAX_LR, weight_decay=config.WEIGHT_DECAY)
     scheduler = get_cosine_schedule_with_warmup(optimizer, num_warmup_steps=config.WARMUP_STEPS, num_training_steps=config.TOTAL_STEPS)
@@ -259,22 +278,27 @@ def main():
         for _ in range(start_step): scheduler.step()
         logger.info(f"Resumed at Step {start_step} / LR: {scheduler.get_last_lr()[0]:.2e}")
     
+    collator = Collator(tokenizer, config.MAX_SEQ_LENGTH)
+    
+    # Use num_workers=0 for local testing to avoid Windows multiprocessing issues
+    num_workers = 0 if device.type == "cpu" or os.name == "nt" else 4
+    
     # 1. LITERACY
     if start_step < config.STAGE1_STEPS:
         ds = load_from_disk(config.DATA_LITERACY)
-        loader = DataLoader(ds, batch_size=config.BATCH_SIZE, shuffle=True, collate_fn=lambda b: collate_fn(b, tokenizer, config.MAX_SEQ_LENGTH), num_workers=4, pin_memory=True)
+        loader = DataLoader(ds, batch_size=config.BATCH_SIZE, shuffle=True, collate_fn=collator, num_workers=num_workers, pin_memory=True if device.type == "cuda" else False)
         start_step = train_phase(model, tokenizer, loader, optimizer, scheduler, scaler, config, logger, start_step, config.STAGE1_STEPS, device, "Literacy")
 
     # 2. KNOWLEDGE
     if start_step < (config.STAGE1_STEPS + config.STAGE2_STEPS):
         ds = load_from_disk(config.DATA_KNOWLEDGE)
-        loader = DataLoader(ds, batch_size=config.BATCH_SIZE, shuffle=True, collate_fn=lambda b: collate_fn(b, tokenizer, config.MAX_SEQ_LENGTH), num_workers=4, pin_memory=True)
+        loader = DataLoader(ds, batch_size=config.BATCH_SIZE, shuffle=True, collate_fn=collator, num_workers=num_workers, pin_memory=True if device.type == "cuda" else False)
         start_step = train_phase(model, tokenizer, loader, optimizer, scheduler, scaler, config, logger, start_step, config.STAGE1_STEPS + config.STAGE2_STEPS, device, "Knowledge")
 
     # 3. REASONING
     if start_step < config.TOTAL_STEPS:
         ds = load_from_disk(config.DATA_REASONING)
-        loader = DataLoader(ds, batch_size=config.BATCH_SIZE, shuffle=True, collate_fn=lambda b: collate_fn(b, tokenizer, config.MAX_SEQ_LENGTH), num_workers=4, pin_memory=True)
+        loader = DataLoader(ds, batch_size=config.BATCH_SIZE, shuffle=True, collate_fn=collator, num_workers=num_workers, pin_memory=True if device.type == "cuda" else False)
         start_step = train_phase(model, tokenizer, loader, optimizer, scheduler, scaler, config, logger, start_step, config.TOTAL_STEPS, device, "Reasoning")
 
     logger.info("3-Stage Pre-training complete!")

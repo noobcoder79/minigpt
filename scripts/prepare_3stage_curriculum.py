@@ -3,50 +3,63 @@ import os
 import sys
 import random
 import multiprocessing
+import torch
 from datasets import load_dataset, load_from_disk, concatenate_datasets, Dataset, IterableDataset
 from transformers import AutoTokenizer
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
 
 RAW_DATA_PATH = "/workspace/data/raw"
-OUTPUT_DIR = "/workspace/attempt2/data/pretrain_3stage"
-LOG_DIR = "/workspace/attempt2/logs"
+OUTPUT_DIR = "data/pretrain_3stage"
+LOG_DIR = "logs"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
 
-def tokenize_and_save(datasets_dict, output_path, total_samples=1000000, num_proc=8):
+def get_env_limit(var_name, default=None):
+    val = os.getenv(var_name)
+    if val:
+        try:
+            val = int(val)
+            return val if val > 0 else None
+        except ValueError:
+            pass
+    return default
+
+def tokenize_and_save(datasets_dict, output_path, total_samples=None, num_proc=8):
     tokenizer = AutoTokenizer.from_pretrained("gpt2")
     tokenizer.pad_token = tokenizer.eos_token
     
     subsets = []
-    samples_per_ds = total_samples // len(datasets_dict)
+    
+    if total_samples and len(datasets_dict) > 0:
+        samples_per_ds = total_samples // len(datasets_dict)
+    else:
+        samples_per_ds = None
     
     for name, ds in datasets_dict.items():
         print(f"  [{os.path.basename(output_path)}] Processing {name} ({'streaming' if not hasattr(ds, '__len__') else len(ds)})...")
         
-        # Select subset if not streaming
-        if hasattr(ds, "__len__") and len(ds) > samples_per_ds:
-            ds = ds.select(random.sample(range(len(ds)), samples_per_ds))
-        elif not hasattr(ds, "__len__"):
-            ds = ds.take(samples_per_ds)
+        if samples_per_ds is not None:
+             if hasattr(ds, "__len__") and len(ds) > samples_per_ds:
+                ds = ds.select(random.sample(range(len(ds)), samples_per_ds))
+             elif not hasattr(ds, "__len__"):
+                ds = ds.take(samples_per_ds)
 
-        # Normalize to 'text' column
         def format_fn(x):
-            if name == "wikipedia": return {"text": x["text"]}
-            if name == "math": return {"text": x["problem"]}
-            if name == "reasoning": return {"text": f"Question: {x['question']}\nAnswer: {x['answer']}"}
-            if name == "logic":
-                choices = "\n".join([f"{l}: {t}" for l, t in zip(x['choices']['label'], x['choices']['text'])])
-                return {"text": f"Question: {x['question_stem']}\nChoices:\n{choices}\nAnswer: {x['answerKey']}"}
+            # Universal normalizer
             if "text" in x: return {"text": x["text"]}
-            if "content" in x: return {"text": x["content"]}
+            if "instruction" in x: return {"text": f"Question: {x['instruction']}\nAnswer: {x.get('output', x.get('response', ''))}"}
+            if "question" in x: return {"text": f"Question: {x['question']}\nAnswer: {x.get('answer', '')}"}
+            if "problem" in x: return {"text": x["problem"]}
             return {"text": str(next(iter(x.values())))}
 
-        # Use num_proc for non-streaming data
         is_streaming = not hasattr(ds, "__len__")
         map_kwargs = {"num_proc": num_proc} if not is_streaming else {}
         
         ds = ds.map(format_fn, remove_columns=ds.column_names if hasattr(ds, "column_names") else None, **map_kwargs)
         
-        # Tokenize (batched=True works for both, but num_proc/desc only for non-streaming)
         def tokenize_fn(examples):
             return tokenizer(examples["text"], truncation=True, max_length=1024)
         
@@ -56,7 +69,6 @@ def tokenize_and_save(datasets_dict, output_path, total_samples=1000000, num_pro
         
         tokenized = ds.map(tokenize_fn, batched=True, remove_columns=["text"], **map_kwargs_tok)
         if isinstance(tokenized, IterableDataset):
-            print(f"    - Converting iterable dataset {name} to memory dataset...")
             def gen():
                 yield from tokenized
             tokenized = Dataset.from_generator(gen)
@@ -66,56 +78,61 @@ def tokenize_and_save(datasets_dict, output_path, total_samples=1000000, num_pro
     print(f"  [{os.path.basename(output_path)}] Interleaving and Shuffling...")
     combined = concatenate_datasets(subsets).shuffle(seed=42)
     combined.save_to_disk(output_path)
+    
+    print(f"  [VERIFY] Samples from {os.path.basename(output_path)}:")
+    for i in range(min(3, len(combined))):
+        ids = combined[i]["input_ids"]
+        text = tokenizer.decode(ids)
+        print(f"    Sample {i+1}: {text[:100]}...")
     print(f"  [DONE] Saved to {output_path}")
+
+def load_data_safe(local_path, hf_name, hf_config=None, hf_split="train", stream=False):
+    if os.path.exists(local_path):
+        return load_from_disk(local_path)
+    else:
+        print(f"  - Local not found. Downloading HF: {hf_name}")
+        return load_dataset(hf_name, hf_config, split=hf_split, streaming=stream)
 
 def prepare_stage1():
     print("--- Starting Phase 1: Literacy ---")
+    el = get_env_limit("SAMPLES_ENGLISH", None)
+    il = get_env_limit("SAMPLES_INSTRUCT", None)
+    # If both are None, pass None to tokenize_and_save to signal "Full"
+    total = (el + il) if (el is not None and il is not None) else None
+    
     stage1_ds = {
-        "english": load_from_disk(os.path.join(RAW_DATA_PATH, "english_full")),
-        "instruct": load_from_disk(os.path.join(RAW_DATA_PATH, "instruct_full"))
+        "english": load_data_safe(os.path.join(RAW_DATA_PATH, "english_full"), "wikitext", "wikitext-2-raw-v1"),
+        "instruct": load_data_safe(os.path.join(RAW_DATA_PATH, "instruct_full"), "tatsu-lab/alpaca")
     }
-    tokenize_and_save(stage1_ds, os.path.join(OUTPUT_DIR, "p1_literacy"), total_samples=1500000)
+    tokenize_and_save(stage1_ds, os.path.join(OUTPUT_DIR, "p1_literacy"), total_samples=total)
 
 def prepare_stage2():
-    # Redirect stdout to a separate file for this process so simple logging doesn't get messed up
-    sys.stdout = open(os.path.join(LOG_DIR, "data_prep_stage2.log"), "w", buffering=1)
-    sys.stderr = sys.stdout
     print("--- Starting Phase 2: Knowledge ---")
-    print("Loading Wikipedia (Non-streaming for speed)...")
-    # Using wikimedia/wikipedia with full download (memory mapped)
-    # This allows random sampling and faster tokenization with multiprocessing
-    wiki = load_dataset("wikimedia/wikipedia", "20231101.en", split='train', streaming=False)
-    stage2_ds = {
-        "wikipedia": wiki
-    }
-    # Using 16 procs for faster processing
-    tokenize_and_save(stage2_ds, os.path.join(OUTPUT_DIR, "p2_knowledge"), total_samples=1000000, num_proc=24)
+    wl = get_env_limit("SAMPLES_WIKIPEDIA", None)
+    wiki = load_data_safe(os.path.join(RAW_DATA_PATH, "wikipedia_full"), "wikitext", "wikitext-103-raw-v1", stream=(wl is not None and wl < 5000))
+    if hasattr(wiki, "keys") and "train" in wiki: wiki = wiki["train"]
+    tokenize_and_save({"wikipedia": wiki}, os.path.join(OUTPUT_DIR, "p2_knowledge"), total_samples=wl)
 
 def prepare_stage3():
     print("--- Starting Phase 3: Reasoning ---")
+    ml = get_env_limit("SAMPLES_MATH", None)
+    rl = get_env_limit("SAMPLES_REASONING", None)
+    ll = get_env_limit("SAMPLES_LOGIC", None)
+    
+    total = (ml + rl + ll) if (ml is not None and rl is not None and ll is not None) else None
+
     stage3_ds = {
-        "math": load_from_disk(os.path.join(RAW_DATA_PATH, "math_full")),
-        "reasoning": load_from_disk(os.path.join(RAW_DATA_PATH, "reasoning_full")),
-        "logic": load_from_disk(os.path.join(RAW_DATA_PATH, "logic_full"))
+        "math": load_data_safe(os.path.join(RAW_DATA_PATH, "math_full"), "gsm8k", "main"),
+        "reasoning": load_data_safe(os.path.join(RAW_DATA_PATH, "reasoning_full"), "yahma/alpaca-cleaned"), 
+        "logic": load_data_safe(os.path.join(RAW_DATA_PATH, "logic_full"), "tau/commonsense_qa")
     }
-    tokenize_and_save(stage3_ds, os.path.join(OUTPUT_DIR, "p3_reasoning"), total_samples=1500000)
+    tokenize_and_save(stage3_ds, os.path.join(OUTPUT_DIR, "p3_reasoning"), total_samples=total)
 
 def main():
-    print("Launching Parallel 3-Stage Curriculum Data Preparation...")
-    
-    processes = [
-        multiprocessing.Process(target=prepare_stage1),
-        multiprocessing.Process(target=prepare_stage2),
-        multiprocessing.Process(target=prepare_stage3)
-    ]
-    
-    for p in processes:
-        p.start()
-        
-    for p in processes:
-        p.join()
-        
-    print("\n[SUCCESS] All 3 stages are prepared and saved to disk.")
+    prepare_stage1()
+    prepare_stage2()
+    prepare_stage3()
+    print("\n[SUCCESS] All 3 stages are prepared.")
 
 if __name__ == "__main__":
     main()
